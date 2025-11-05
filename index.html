@@ -1,0 +1,384 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Draw Waveform → Sound (with ADSR)</title>
+  <style>
+    :root{font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,'Helvetica Neue',Arial;}
+    body{margin:18px;background:#0f172a;color:#e6eef8}
+    h1{font-size:18px;margin:0 0 8px}
+    .card{background:#0b1220;padding:14px;border-radius:10px;box-shadow:0 6px 18px rgba(2,6,23,.6);}
+    canvas{background:#0b1220;border:1px solid #17203a;border-radius:6px;display:block;width:100%;height:160px}
+    .row{display:flex;gap:10px;flex-wrap:wrap;margin-top:10px}
+    label{font-size:13px;color:#9fb0d6}
+    input[type=range]{width:150px}
+    input[type=number]{width:80px}
+    button{background:#2563eb;color:#fff;padding:8px 10px;border-radius:8px;border:0;cursor:pointer}
+    button.ghost{background:transparent;border:1px solid #284564;color:#9fb0d6}
+    .controls{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+    .small{font-size:13px;color:#9fb0d6}
+    footer{margin-top:12px;color:#7f97b8;font-size:13px}
+    .col{display:flex;flex-direction:column}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Draw Waveform → Play with ADSR</h1>
+    <p class="small">Draw a single cycle waveform on the canvas. It will be looped as a periodic waveform. Use the frequency control to set pitch and ADSR to shape the amplitude.</p>
+
+    <canvas id="waveCanvas" width="1024" height="256"></canvas>
+
+    <div class="row">
+      <div class="col">
+        <label class="small">Resolution (samples / cycle)</label>
+        <input id="resolution" type="number" min="64" max="8192" value="2048" step="1" />
+      </div>
+
+      <div class="col">
+        <label class="small">Frequency (Hz)</label>
+        <input id="freq" type="number" min="20" max="5000" value="440" />
+      </div>
+
+      <div class="col">
+        <label class="small">Duration for export (s)</label>
+        <input id="exportDur" type="number" min="0.1" max="30" step="0.1" value="5" />
+      </div>
+
+      <div class="col">
+        <label class="small">Smoothing</label>
+        <input id="smoothing" type="range" min="0" max="1" step="0.01" value="0.0" />
+      </div>
+    </div>
+
+    <hr style="border:0;border-top:1px solid #122235;margin:12px 0">
+
+    <div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap">
+      <div>
+        <label class="small">Attack (s)</label><br>
+        <input id="att" type="range" min="0" max="2" step="0.01" value="0.02" />
+      </div>
+      <div>
+        <label class="small">Decay (s)</label><br>
+        <input id="dec" type="range" min="0" max="2" step="0.01" value="0.1" />
+      </div>
+      <div>
+        <label class="small">Sustain (0–1)</label><br>
+        <input id="sus" type="range" min="0" max="1" step="0.01" value="0.7" />
+      </div>
+      <div>
+        <label class="small">Release (s)</label><br>
+        <input id="rel" type="range" min="0" max="5" step="0.01" value="0.3" />
+      </div>
+
+      <div style="margin-left:6px;display:flex;gap:8px;align-items:center">
+        <button id="play">Play</button>
+        <button id="stop" class="ghost">Stop</button>
+        <button id="export" class="ghost">Export WAV</button>
+        <button id="clear" class="ghost">Clear</button>
+        <button id="randomize" class="ghost">Random</button>
+      </div>
+    </div>
+
+    <div class="row" style="margin-top:12px;align-items:center;">
+      <div class="small">Status: <span id="status">idle</span></div>
+    </div>
+
+    <footer>Tip: Draw a nice smooth curve for musical tones. Sharp discontinuities create high harmonics.</footer>
+  </div>
+
+<script>
+// Draw-to-sound single-file app
+const canvas = document.getElementById('waveCanvas');
+const ctx = canvas.getContext('2d');
+let drawing = false;
+let samples = new Float32Array(parseInt(document.getElementById('resolution').value));
+let points = [];
+
+function resizeCanvas() {
+  // keep internal resolution fixed from width/height attributes - canvas already set in HTML
+  drawGrid();
+}
+
+function drawGrid(){
+  const w = canvas.width, h = canvas.height;
+  ctx.clearRect(0,0,w,h);
+  // background gradient
+  const g = ctx.createLinearGradient(0,0,0,h);
+  g.addColorStop(0,'rgba(12,20,34,0)');
+  g.addColorStop(1,'rgba(6,10,18,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0,0,w,h);
+
+  // center line
+  ctx.strokeStyle = '#22405a';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0,h/2);
+  ctx.lineTo(w,h/2);
+  ctx.stroke();
+
+  // draw waveform if points exist
+  if(points.length>0){
+    ctx.strokeStyle = '#36b37e';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    for(let i=0;i<points.length;i++){
+      const x = points[i].x; const y = points[i].y;
+      if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+    }
+    ctx.stroke();
+  }
+}
+
+function setSamplesFromPoints(){
+  const N = samples.length;
+  // fill samples from points by linear interpolation
+  if(points.length===0){
+    for(let i=0;i<N;i++) samples[i]=0;
+    return;
+  }
+  // create array of x positions in pixels (0..w)
+  // ensure points sorted by x
+  points.sort((a,b)=>a.x-b.x);
+  const w = canvas.width, h = canvas.height;
+  for(let i=0;i<N;i++){
+    const px = (i/(N-1))*w;
+    // find segment
+    let j=0;
+    while(j<points.length-1 && points[j+1].x < px) j++;
+    const p0 = points[j];
+    const p1 = (j<points.length-1)?points[j+1]:p0;
+    const t = (p1.x===p0.x)?0:((px-p0.x)/(p1.x-p0.x));
+    const y = p0.y*(1-t)+p1.y*t;
+    // map canvas y to -1..1
+    samples[i] = -((y / h) - 0.5) * 2;
+  }
+}
+
+// smoothing simple one-pass lowpass if smoothing > 0
+function applySmoothing(amount){
+  if(amount<=0) return;
+  const a = amount; // 0..1
+  let prev = samples[0];
+  for(let i=1;i<samples.length;i++){
+    prev = prev*(1-a) + samples[i]*a;
+    samples[i] = prev;
+  }
+}
+
+// initial blank middle line
+function resetPoints(){
+  points = [];
+  const w = canvas.width, h = canvas.height;
+  // default: flat line at center
+  points.push({x:0,y:h/2});
+  points.push({x:w,y:h/2});
+  setSamplesFromPoints();
+  drawGrid();
+}
+
+canvas.addEventListener('mousedown', (e)=>{
+  drawing = true; points = []; addPoint(e);
+});
+canvas.addEventListener('mousemove', (e)=>{ if(drawing) addPoint(e); });
+window.addEventListener('mouseup', ()=>{ if(drawing) drawing=false; });
+
+function addPoint(e){
+  const rect = canvas.getBoundingClientRect();
+  const x = (e.clientX - rect.left) * (canvas.width / rect.width);
+  const y = (e.clientY - rect.top) * (canvas.height / rect.height);
+  // push point
+  points.push({x,y});
+  // throttle drawing by drawing every few points
+  if(points.length%2===0) drawGrid();
+}
+
+// UI elements
+const resEl = document.getElementById('resolution');
+const freqEl = document.getElementById('freq');
+const statusEl = document.getElementById('status');
+const att = document.getElementById('att');
+const dec = document.getElementById('dec');
+const sus = document.getElementById('sus');
+const rel = document.getElementById('rel');
+const smoothingEl = document.getElementById('smoothing');
+
+resEl.addEventListener('change', ()=>{
+  const n = parseInt(resEl.value);
+  samples = new Float32Array(n);
+  setSamplesFromPoints();
+  drawGrid();
+});
+
+smoothingEl.addEventListener('input', ()=>{
+  setSamplesFromPoints();
+  applySmoothing(parseFloat(smoothingEl.value));
+  drawGrid();
+});
+
+// audio playback
+let ctxAudio = null;
+let sourceNode = null;
+let gainNode = null;
+
+function makeBufferFromSamples(sampleArray){
+  const sr = (ctxAudio)?ctxAudio.sampleRate:44100;
+  const buffer = (ctxAudio)?ctxAudio.createBuffer(1, sampleArray.length, sr):null;
+  if(buffer){
+    buffer.getChannelData(0).set(sampleArray);
+  }
+  return buffer;
+}
+
+function play(){
+  if(!ctxAudio) ctxAudio = new (window.AudioContext || window.webkitAudioContext)();
+  setSamplesFromPoints();
+  applySmoothing(parseFloat(smoothingEl.value));
+
+  const N = samples.length;
+  const buffer = makeBufferFromSamples(samples);
+  if(!buffer) return;
+
+  stop();
+
+  sourceNode = ctxAudio.createBufferSource();
+  sourceNode.buffer = buffer;
+  sourceNode.loop = true;
+
+  gainNode = ctxAudio.createGain();
+  gainNode.gain.setValueAtTime(0.0001, ctxAudio.currentTime);
+
+  sourceNode.connect(gainNode).connect(ctxAudio.destination);
+
+  // set playbackRate to achieve desired frequency
+  const desiredF = parseFloat(freqEl.value);
+  const playRate = desiredF * N / ctxAudio.sampleRate;
+  sourceNode.playbackRate.value = playRate;
+
+  const now = ctxAudio.currentTime;
+  const A = parseFloat(att.value), D = parseFloat(dec.value), S = parseFloat(sus.value), R = parseFloat(rel.value);
+  // ADSR envelope
+  gainNode.gain.cancelScheduledValues(now);
+  gainNode.gain.setValueAtTime(0.0001, now);
+  gainNode.gain.exponentialRampToValueAtTime(1.0, Math.max(now + A, now + 0.0001));
+  gainNode.gain.exponentialRampToValueAtTime(Math.max(0.0001, S), now + A + Math.max(0.0001, D));
+
+  sourceNode.start();
+  statusEl.textContent = 'playing';
+}
+
+function stop(){
+  if(!ctxAudio) return;
+  if(sourceNode && gainNode){
+    const now = ctxAudio.currentTime;
+    const R = parseFloat(rel.value);
+    gainNode.gain.cancelScheduledValues(now);
+    gainNode.gain.setValueAtTime(gainNode.gain.value, now);
+    gainNode.gain.exponentialRampToValueAtTime(0.0001, now + Math.max(0.001,R));
+    try{ sourceNode.stop(now + Math.max(0.001,R)); } catch(e){}
+  }
+  sourceNode = null; gainNode = null;
+  statusEl.textContent = 'stopped';
+}
+
+// Export WAV: create a buffer of length duration seconds by repeating the cycle, applying ADSR envelope
+function exportWAV(){
+  const dur = parseFloat(document.getElementById('exportDur').value);
+  if(dur<=0) return;
+  if(!ctxAudio) ctxAudio = new (window.AudioContext || window.webkitAudioContext)();
+  setSamplesFromPoints();
+  applySmoothing(parseFloat(smoothingEl.value));
+  const sr = ctxAudio.sampleRate;
+  const totalSamples = Math.floor(sr * dur);
+  const cycle = samples;
+  const out = new Float32Array(totalSamples);
+  for(let i=0;i<totalSamples;i++){
+    out[i] = cycle[i % cycle.length];
+  }
+  // apply ADSR envelope across the whole duration
+  const A = parseFloat(att.value), D = parseFloat(dec.value), S = parseFloat(sus.value), R = parseFloat(rel.value);
+  const A_s = Math.floor(A*sr), D_s = Math.floor(D*sr), R_s = Math.floor(R*sr);
+  const sustainStart = A_s + D_s;
+  for(let i=0;i<totalSamples;i++){
+    let env = 1.0;
+    if(i < A_s){ env = (i / Math.max(1,A_s)); }
+    else if(i < A_s + D_s){ const t = (i - A_s) / Math.max(1,D_s); env = 1 + (S - 1)*t; }
+    else if(i >= totalSamples - R_s){ const t = (totalSamples - i) / Math.max(1,R_s); env = S * t; }
+    else { env = S; }
+    out[i] *= env;
+  }
+  const wav = encodeWAV(out, sr);
+  const blob = new Blob([wav], {type:'audio/wav'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = 'waveform.wav';
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+// WAV encoder (mono, 16-bit)
+function encodeWAV(samplesFloat32, sampleRate) {
+  const buffer = new ArrayBuffer(44 + samplesFloat32.length * 2);
+  const view = new DataView(buffer);
+
+  function writeString(view, offset, string) {
+    for (let i = 0; i < string.length; i++) {
+      view.setUint8(offset + i, string.charCodeAt(i));
+    }
+  }
+
+  /* RIFF identifier */ writeString(view, 0, 'RIFF');
+  /* file length */ view.setUint32(4, 36 + samplesFloat32.length * 2, true);
+  /* RIFF type */ writeString(view, 8, 'WAVE');
+  /* format chunk identifier */ writeString(view, 12, 'fmt ');
+  /* format chunk length */ view.setUint32(16, 16, true);
+  /* sample format (raw) */ view.setUint16(20, 1, true);
+  /* channel count */ view.setUint16(22, 1, true);
+  /* sample rate */ view.setUint32(24, sampleRate, true);
+  /* byte rate (sampleRate * blockAlign) */ view.setUint32(28, sampleRate * 2, true);
+  /* block align (channelCount * bytesPerSample) */ view.setUint16(32, 2, true);
+  /* bits per sample */ view.setUint16(34, 16, true);
+  /* data chunk identifier */ writeString(view, 36, 'data');
+  /* data chunk length */ view.setUint32(40, samplesFloat32.length * 2, true);
+
+  // write PCM samples
+  let offset = 44;
+  for (let i = 0; i < samplesFloat32.length; i++, offset += 2) {
+    let s = Math.max(-1, Math.min(1, samplesFloat32[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+  }
+
+  return view;
+}
+
+// buttons
+document.getElementById('play').addEventListener('click', ()=>{ play(); });
+document.getElementById('stop').addEventListener('click', ()=>{ stop(); });
+document.getElementById('export').addEventListener('click', ()=>{ exportWAV(); });
+document.getElementById('clear').addEventListener('click', ()=>{ resetPoints(); statusEl.textContent='cleared'; });
+document.getElementById('randomize').addEventListener('click', ()=>{ randomize(); });
+
+function randomize(){
+  const w = canvas.width, h = canvas.height;
+  points = [];
+  const steps = 8 + Math.floor(Math.random()*20);
+  for(let i=0;i<=steps;i++){
+    const x = (i/steps)*w;
+    const y = (0.2 + Math.random()*0.6)*h;
+    points.push({x,y});
+  }
+  setSamplesFromPoints();
+  applySmoothing(parseFloat(smoothingEl.value));
+  drawGrid();
+}
+
+// initialize
+resetPoints();
+resizeCanvas();
+window.addEventListener('resize', ()=>{ /* canvas size fixed in pixels; do nothing */ });
+
+</script>
+</body>
+</html>
